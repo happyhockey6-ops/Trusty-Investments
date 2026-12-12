@@ -25,6 +25,7 @@ from ibi.db.models import (
     TrackedCompanyRecord,
 )
 from ibi.financial_engine import results_store
+from ibi.telegram import digest as digest_module
 from ibi.telegram import runner
 from ibi.telegram.digest import FOOTER, NO_NEWS, PRICES
 from ibi.telegram.sender import SendError
@@ -330,11 +331,11 @@ def test_failed_second_message_preserves_backlog_and_retry(engine, harness, deli
     for cik in range(1, 7):
         assert harness.add(cik) == 0
     assert harness.run() == 0
-    # Tracked display names are text. Keep the real refresh's canonical names
-    # inside the existing PostgreSQL limit, then exercise multipart output.
+    # Escaping six names expands the digest beyond one message even with
+    # each source field capped at 120 characters.
     with Session(engine) as session, session.begin():
         for company in session.scalars(select(TrackedCompanyRecord)):
-            company.name = "<Fixture>" * 120
+            company.name = '"' * 120
     ids = {row.id for row in all_rows(engine, RefreshRunRecord)}
     assert ids == {10, 11}
     run, sender = delivery
@@ -517,3 +518,74 @@ def test_private_content_retries_once_and_only_sends_safe_digest(
         assert secret not in message(sender) + caplog.text
         for model in (TelegramRun, TelegramDelivery, TelegramRefreshReport):
             assert secret not in str(all_rows(engine, model))
+
+
+@pytest.mark.parametrize("bypass_name_cap", [False, True], ids=["field-cap", "pre-split-guard"])
+def test_chat_id_across_old_split_boundary_is_never_sent(
+    engine, harness, delivery, monkeypatch, caplog, bypass_name_cap
+):
+    run_id = real_run(harness, engine, 1)
+    prefix = "C1 · "
+    split_at = len(CHAT) // 2
+    name = "A" * (4096 - len(prefix) - split_at) + CHAT
+    name += "Z" * (5000 - len(name))
+    with Session(engine) as session, session.begin():
+        session.get(TrackedCompanyRecord, 1).name = name
+
+    # Demonstrate exactly what the old guard could see after the internal split.
+    old_messages = digest_module._pack([prefix + name])
+    assert old_messages[0].endswith(CHAT[:split_at])
+    assert old_messages[1].startswith(CHAT[split_at:])
+    assert CHAT not in "\n".join(old_messages)
+
+    if bypass_name_cap:
+        # Isolate the second defense by restoring just this one unbounded field.
+        short_text = digest_module._short_text
+        monkeypatch.setattr(
+            digest_module,
+            "_short_text",
+            lambda value, *args: name if value == name else short_text(value, *args),
+        )
+        pack = Mock(wraps=digest_module._pack)
+        monkeypatch.setattr(digest_module, "_pack", pack)
+
+    run, sender = delivery
+    assert run() == 0
+    body = message(sender)
+    if bypass_name_cap:
+        assert "C1 · changed" in body and "Full details: open What's New" in body
+        assert all(CHAT not in line for call in pack.call_args_list for line in call.args[0])
+        assert not all_rows(engine, TelegramDelivery)
+        assert any(
+            getattr(row, "operation", "") == "telegram.private_content" for row in caplog.records
+        )
+    else:
+        name_line = next(line for line in body.splitlines() if line.startswith(prefix))
+        assert len(name_line.removeprefix(prefix)) == 120
+        assert "…" in name_line and all_rows(engine, TelegramDelivery)
+
+    assert len(sender.send.call_args_list) <= 10
+    assert all(len(call.args[1].encode("utf-16-le")) <= 8192 for call in sender.send.call_args_list)
+    assert [report.refresh_run_id for report in reports(engine)] == [run_id]
+    for secret in (CHAT, TOKEN, SECRET):
+        assert secret not in body + caplog.text
+        for model in (TelegramRun, TelegramDelivery, TelegramRefreshReport):
+            assert secret not in str(all_rows(engine, model))
+
+
+def test_outgoing_messages_are_checked_even_when_the_rendered_text_passes(
+    engine, harness, delivery, monkeypatch, caplog
+):
+    real_run(harness, engine, 1)
+
+    # Simulate a match appearing at packing time. Neither full nor compact
+    # output may bypass the final check.
+    pack = Mock(return_value=[CHAT])
+    monkeypatch.setattr(digest_module, "_pack", pack)
+    run, sender = delivery
+    assert run() == 1
+    assert pack.call_count == 2
+    assert not sender.send.called and not reports(engine)
+    assert not all_rows(engine, TelegramDelivery)
+    assert [record.status for record in all_rows(engine, TelegramRun)] == ["failed"]
+    assert CHAT not in caplog.text and CHAT not in str(all_rows(engine, TelegramRun))
