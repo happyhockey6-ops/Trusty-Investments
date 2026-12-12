@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest.mock import Mock
 
 import pytest
-from sqlalchemy import event, select, text
+from sqlalchemy import event, insert, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -413,3 +413,107 @@ def test_documented_compose_dry_run(engine, harness, delivery, capsys, monkeypat
     output = capsys.readouterr().out
     assert "recipient 1\nTrusty SEC update" in output and FOOTER in output
     assert not sender.send.called and not reports(engine)
+
+
+def test_large_first_run_does_not_block_later_notifications(engine, harness, delivery):
+    size = 10_000
+    with terminal_seed(engine, 1) as first:
+        first.status = "failed"
+        first.abort_reason = "rate_limited_aborted"
+        first.companies_planned = first.companies_total = first.companies_failed = size
+    with Session(engine) as session, session.begin():
+        session.execute(
+            insert(RefreshItemRecord),
+            [
+                dict(
+                    run_id=1,
+                    cik=cik,
+                    entity_id=f"CIK{cik:010d}",
+                    ticker=f"FIX{cik}",
+                    status="failed",
+                    error_category="rate_limited",
+                    submissions_disposition="fetch_failed",
+                    companyfacts_disposition="not_fetched",
+                    filings_written=0,
+                    facts_written=0,
+                    metrics_status="not_requested",
+                    started_at=NOW,
+                    finished_at=NOW,
+                    duration_ms=0,
+                )
+                for cik in range(1, size + 1)
+            ],
+        )
+    assert real_run(harness, engine, 1) == 2
+    run, sender = delivery
+    assert run() == 0
+    text = message(sender)
+    assert "Refresh #1 · INCOMPLETE · failed" in text
+    assert "Refresh #2 · Complete · succeeded" in text
+    assert "+9975 more — see What's New (10000 companies)" in text
+    assert sender.send.call_count <= 10
+    assert all(len(call.args[1].encode("utf-16-le")) <= 8192 for call in sender.send.call_args_list)
+    assert [report.refresh_run_id for report in reports(engine)] == [1, 2]
+
+
+def test_running_and_out_of_order_notice_limits(engine, harness, delivery):
+    with terminal_seed(engine, 9):
+        pass
+    with Session(engine) as session, session.begin():
+        session.add_all(
+            RefreshRunRecord(
+                id=i, status="running", trigger="manual", companies_planned=0, started_at=NOW
+            )
+            for i in range(1, 9)
+        )
+    run, sender = delivery
+    assert run() == 0
+    text = message(sender)
+    assert text.count("is still in progress; it will be reported") == 5
+    assert text.count("Refresh history is out of order:") == 5
+    assert "+3 more refresh runs in progress" in text
+    assert "+3 more out-of-order refresh runs" in text
+    assert [report.refresh_run_id for report in reports(engine)] == [9]
+
+
+@pytest.mark.parametrize("field", ["name", "ticker"])
+def test_private_content_retries_once_and_only_sends_safe_digest(
+    engine, harness, delivery, monkeypatch, caplog, field
+):
+    run_id = real_run(harness, engine, 1)
+    render = Mock(wraps=runner.digest)
+    monkeypatch.setattr(runner, "digest", render)
+    with Session(engine) as session, session.begin():
+        if field == "name":
+            session.get(TrackedCompanyRecord, 1).name = f"Fixture {CHAT}"
+        else:
+            session.scalar(select(RefreshItemRecord)).ticker = f"FIX{CHAT}"
+
+    run, sender = delivery
+    assert run() == (0 if field == "name" else 1)
+    assert [call.kwargs.get("compact_only", False) for call in render.call_args_list] == [
+        False,
+        True,
+    ]
+    warnings = [
+        row for row in caplog.records if getattr(row, "operation", "") == "telegram.private_content"
+    ]
+    assert len(warnings) == 1
+    if field == "name":
+        assert "C1 · changed" in message(sender)
+        assert "Full details: open What's New in Trusty" in message(sender)
+        assert [report.refresh_run_id for report in reports(engine)] == [run_id]
+        assert not all_rows(engine, TelegramDelivery)
+    else:
+        assert not sender.send.called
+        assert not reports(engine) and not all_rows(engine, TelegramDelivery)
+        assert [row.status for row in all_rows(engine, TelegramRun)] == ["failed"]
+        with Session(engine) as session, session.begin():
+            session.scalar(select(RefreshItemRecord)).ticker = "C1"
+        assert run() == 0
+        assert [report.refresh_run_id for report in reports(engine)] == [run_id]
+        assert all_rows(engine, TelegramDelivery)
+    for secret in (CHAT, TOKEN, SECRET):
+        assert secret not in message(sender) + caplog.text
+        for model in (TelegramRun, TelegramDelivery, TelegramRefreshReport):
+            assert secret not in str(all_rows(engine, model))

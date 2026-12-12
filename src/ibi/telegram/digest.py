@@ -18,6 +18,7 @@ FOOTER = (
 NO_NEWS = "No completed SEC refresh since the last update."
 MAX_RUNS_PER_DIGEST = 14
 MAX_MESSAGES = 10
+PROTECTED_UNITS = 2_000
 _DETAIL_HINT = "Full details: open What's New in Trusty"
 _KINDS = ("changed", "no_new_data", "failed", "interrupted", "inconsistent", "unchanged")
 _CATEGORIES = {
@@ -39,18 +40,76 @@ def safe(value):
     return escape(" ".join(str(value).split()))
 
 
-def _text(value):
-    # Stored display text may contain links. Only the explicit SEC filing URL
-    # field may introduce a link to a message.
-    return safe(
-        re.sub(
-            r"(?i)(?:[a-z][a-z0-9+.-]*://|www\.)\S+"
-            r"|\b(?:[a-z0-9-]+\.)+(?:ts\.net|internal|local|lan)\b"
-            r"|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
-            "[address omitted]",
-            str(value),
-        )
+def _display(value):
+    # Only the explicit SEC filing URL field may introduce a link.
+    return re.sub(
+        r"(?i)(?:[a-z][a-z0-9+.-]*://|www\.)\S+"
+        r"|\b(?:[a-z0-9-]+\.)+(?:ts\.net|internal|local|lan)\b"
+        r"|\b(?:[0-9]{1,3}\.){3}[0-9]{1,3}\b",
+        "[address omitted]",
+        str(value),
     )
+
+
+def _text(value):
+    return safe(_display(value))
+
+
+def _short_text(value, limit):
+    text = " ".join(_display(value).split())
+    if len(text) > limit:
+        # Cut source characters before escaping, retaining context at both ends.
+        left = limit // 2
+        right = limit - left - 1
+        text = text[:left] + "…" + text[-right:]
+    return safe(text)
+
+
+def _ticker_list(refs, limit, length):
+    names = [_short_text(ref.ticker or ref.entity_id, length) for ref in refs[:limit]]
+    if omitted := len(refs) - len(names):
+        names.append(f"+{omitted} more — see What's New")
+    return ", ".join(names) or "none identified"
+
+
+def _protected(run, errors, inconsistent):
+    complete = run.completeness == "complete"
+    heading = f"Refresh #{run.run_id} · {'Complete' if complete else 'INCOMPLETE'}"
+    heading += f" · {_text(run.status)}"
+    affected = len(run.affected)
+    # Progressive profiles reduce optional detail without removing categories
+    # or losing any counts. Measure the actual escaped block at every step.
+    for reasons, reason_length, tickers, ticker_length in (
+        (10, 300, 25, 64),
+        (10, 120, 10, 32),
+        (5, 80, 3, 16),
+        (0, 0, 0, 0),
+    ):
+        names = _ticker_list(run.affected, tickers, ticker_length)
+        block = [heading]
+        if not complete:
+            details = [
+                _short_text(reason, reason_length) for reason in run.incomplete_reasons[:reasons]
+            ]
+            if omitted := len(run.incomplete_reasons) - len(details):
+                details.append(f"+{omitted} more reasons")
+            details.append(f"affected: {names} ({affected} companies)")
+            block[0] += " — " + "; ".join(details)
+        elif affected:
+            block.append(f"{affected} companies did not refresh successfully: {names}")
+        for category, refs in errors.items():
+            block.append(
+                f"Errors: {category} — {_ticker_list(refs, tickers, ticker_length)}"
+                f" ({len(refs)} companies)"
+            )
+        if inconsistent:
+            block.append(
+                f"Inconsistent evidence: {_ticker_list(inconsistent, tickers, ticker_length)}"
+                f" ({len(inconsistent)} companies)"
+            )
+        if len("\n".join(block).encode("utf-16-le")) <= 2 * PROTECTED_UNITS:
+            return block
+    raise ValueError("Protected Telegram run text exceeds the delivery budget")
 
 
 def parts(lines):
@@ -146,51 +205,35 @@ def _company_lines(company, seen, receipts):
         yield "Metric calculation failed"
 
 
-def _sections(runs, prior):
+def _sections(runs, prior, *, compact_only=False):
     """Keep whole-run warnings separate from optional company rows."""
     seen, receipts, sections = set(prior), [], []
     for run in runs:
-        affected = ", ".join(map(_ticker, run.affected))
-        complete = run.completeness == "complete"
-        status = "Complete" if complete else "INCOMPLETE"
-        title = f"Refresh #{run.run_id} · {status} · {_text(run.status)}"
-        if not complete:
-            reasons = "; ".join(map(_text, run.incomplete_reasons))
-            title += f" — {reasons}; affected: {affected or 'none identified'}"
-        protected = [title]
-        if complete and run.affected:
-            protected.append(
-                f"{len(run.affected)} companies did not refresh successfully: {affected}"
-            )
-
         groups, errors, full, compact = defaultdict(list), defaultdict(list), [], []
         for company in sorted(
             run.companies, key=lambda c: (_KINDS.index(c.kind), _ticker(c.ref), c.ref.cik)
         ):
             ticker = _ticker(company.ref)
-            groups[company.kind].append(ticker)
+            groups[company.kind].append(company.ref)
             category = company.error_category
             if company.kind in {"failed", "interrupted"} or company.metrics_status == "failed":
-                errors[category if category in _CATEGORIES else "internal"].append(ticker)
+                errors[category if category in _CATEGORIES else "internal"].append(company.ref)
             extra = " · metrics failed" if company.metrics_status == "failed" else ""
             kind = company.kind.replace("_", " ")
             compact.append(
                 f"{ticker} · {kind} · {len(company.filings)} filings · "
                 f"{len(company.key_facts)} key facts · {len(company.metrics)} calculations{extra}"
             )
-            if company.kind == "changed":
+            if not compact_only and company.kind == "changed":
                 full.extend(_company_lines(company, seen, receipts))
             elif company.metrics_status == "failed":
                 full.append(f"{ticker} · Metric calculation failed")
         if groups["no_new_data"]:
-            full.append("No new data: " + ", ".join(groups["no_new_data"]))
+            full.append("No new data: " + ", ".join(map(_ticker, groups["no_new_data"])))
         if unchanged := groups["unchanged"]:
-            suffix = f" · {', '.join(unchanged)}" if len(unchanged) <= 20 else ""
+            suffix = f" · {', '.join(map(_ticker, unchanged))}" if len(unchanged) <= 20 else ""
             full.append(f"Unchanged: {len(unchanged)} companies{suffix}")
-        protected.extend(f"Errors: {key} — {', '.join(tickers)}" for key, tickers in errors.items())
-        if groups["inconsistent"]:
-            protected.append("Inconsistent evidence: " + ", ".join(groups["inconsistent"]))
-        sections.append((protected, full, compact))
+        sections.append((_protected(run, errors, groups["inconsistent"]), full, compact))
     return sections, receipts
 
 
@@ -215,14 +258,14 @@ def _pack(lines):
     return parts(bounded)
 
 
-def digest(runs, day, timezone, prior=(), *, notices=(), pending=0):
+def digest(runs, day, timezone, prior=(), *, notices=(), pending=0, compact_only=False):
     """Return messages, shown accessions and the count of runs represented."""
     header = f"Trusty SEC update · {safe(day)} ({safe(timezone)})"
     original = len(runs)
     runs = sorted(runs, key=lambda run: run.run_id)[:MAX_RUNS_PER_DIGEST]
     pending += original - len(runs)
     while True:
-        sections, receipts = _sections(runs, prior)
+        sections, receipts = _sections(runs, prior, compact_only=compact_only)
         prefix = [header, *([NO_NEWS] if not runs else [])]
         suffix = list(notices)
         if pending:
@@ -245,7 +288,7 @@ def digest(runs, day, timezone, prior=(), *, notices=(), pending=0):
                 lines.append(f"+{total - count} companies — see What's New")
             return _pack([*lines, PRICES, FOOTER])
 
-        for mode in ("full", "compact"):
+        for mode in ("compact",) if compact_only else ("full", "compact"):
             messages = render(mode)
             if len(messages) <= MAX_MESSAGES:
                 return messages, receipts if mode == "full" else [], len(runs)
