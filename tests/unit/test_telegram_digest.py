@@ -9,7 +9,14 @@ from html import unescape
 import pytest
 
 from ibi.telegram.digest import FOOTER, PRICES, _sections, digest, parts
-from ibi.updates.model import CompanyRef, CompanyUpdate, FactChange, FilingChange, RunUpdate
+from ibi.updates.model import (
+    CompanyRef,
+    CompanyUpdate,
+    FactChange,
+    FilingChange,
+    MetricChange,
+    RunUpdate,
+)
 
 DAY = date(2026, 1, 1)
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -247,3 +254,43 @@ def test_minimum_protected_block_keeps_every_error_category_and_omission_count()
     }
     assert all("+1 more — see What's New (1 companies)" in line for line in block[1:])
     assert block[-1].startswith("Inconsistent evidence:")
+
+
+def test_company_free_text_fields_are_bounded_before_escaping():
+    field = "Q" * 150 + '<&"' * 50
+    source = company(1, name=field, ticker=field)
+    metric = MetricChange(
+        "free_cash_flow",
+        field,
+        1,
+        "value",
+        Decimal("23.125"),
+        field,
+        None,
+        DAY,
+        None,
+        None,
+        field,
+        field,
+    )
+    source = replace(
+        source,
+        filings=(replace(source.filings[0], form_type=field),),
+        key_facts=(replace(source.key_facts[0], line_label=field, unit=field),),
+        metrics=(metric, replace(metric, value=None, reason_code=field)),
+    )
+    full, _, _ = digest([run(1, [source])], DAY, "UTC")
+    compact, _, _ = digest([run(1, [source])], DAY, "UTC", compact_only=True)
+    lines = unescape("\n".join(full)).splitlines()
+    compact_lines = unescape("\n".join(compact)).splitlines()
+    clipped = field[:60] + "…" + field[-59:]
+    assert len(clipped) == 120
+    assert f"{clipped} · {clipped}" in lines
+    assert any(line.startswith(f"{clipped} · {DAY} · https://www.sec.gov/") for line in lines)
+    assert f"{clipped}: 12,000.125 {clipped} · As of {DAY}" in lines
+    assert (
+        f"Calculation · {clipped}: 23.125 {clipped} · period end {DAY} · v{clipped}/{clipped}"
+        in lines
+    )
+    assert f"Calculation · {clipped}: {clipped} · period end {DAY} · v{clipped}/{clipped}" in lines
+    assert f"{clipped} · changed · 1 filings · 1 key facts · 2 calculations" in compact_lines

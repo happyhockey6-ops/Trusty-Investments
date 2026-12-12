@@ -55,7 +55,7 @@ def _text(value):
     return safe(_display(value))
 
 
-def _short_text(value, limit):
+def _short_text(value, limit=120):
     text = " ".join(_display(value).split())
     if len(text) > limit:
         # Cut source characters before escaping, retaining context at both ends.
@@ -155,7 +155,7 @@ def eligible_run_ids(session, fingerprint):
 
 
 def _ticker(ref):
-    return _text(ref.ticker or ref.entity_id)
+    return _short_text(ref.ticker or ref.entity_id)
 
 
 def _period(start, end):
@@ -163,36 +163,38 @@ def _period(start, end):
 
 
 def _company_lines(company, seen, receipts):
-    yield f"{_ticker(company.ref)} · {_text(company.ref.name)}"
+    yield f"{_ticker(company.ref)} · {_short_text(company.ref.name)}"
     for filing in company.filings[:3]:
         url = filing.sec_url
+        form = _short_text(filing.form_type)
         if not re.fullmatch(
             r"https://www\.sec\.gov/Archives/edgar/data/[0-9]+/[0-9]+/[a-zA-Z0-9_./%-]{1,1024}",
             url,
         ) or ".." in url.split("/"):
-            yield f"{_text(filing.form_type)} · {safe(filing.filing_date)} · SEC link unavailable"
+            yield f"{form} · {safe(filing.filing_date)} · SEC link unavailable"
             continue
         repeated = filing.accession_number in seen
         suffix = " (previously reported)" if repeated else ""
-        yield f"{_text(filing.form_type)} · {safe(filing.filing_date)} · {safe(url)}{suffix}"
+        yield f"{form} · {safe(filing.filing_date)} · {safe(url)}{suffix}"
         if not repeated:
             receipts.append(filing.accession_number)
             seen.add(filing.accession_number)
     for fact in summary_facts(company, 6):
         yield (
-            f"{_text(fact.line_label)}: {safe(_exact_value(fact.value))} {_text(fact.unit)} · "
-            f"{_period(fact.start_date, fact.period_end_date)}"
+            f"{_short_text(fact.line_label)}: {safe(_exact_value(fact.value))} "
+            f"{_short_text(fact.unit)} · {_period(fact.start_date, fact.period_end_date)}"
         )
     for metric in company.metrics[:6]:
         value = (
-            f"{safe(_exact_value(metric.value))} {_text(metric.unit)}"
+            f"{safe(_exact_value(metric.value))} {_short_text(metric.unit)}"
             if metric.value is not None
-            else _text(metric.reason_code or metric.status)
+            else _short_text(metric.reason_code or metric.status)
         )
         yield (
-            f"Calculation · {_text(metric.label)}: {value}"
+            f"Calculation · {_short_text(metric.label)}: {value}"
             f" · period end {safe(metric.period_end_date)}"
-            f" · v{_text(metric.calculation_version)}/{_text(metric.selection_policy_version)}"
+            f" · v{_short_text(metric.calculation_version)}/"
+            f"{_short_text(metric.selection_policy_version)}"
         )
     for rows, cap, name in (
         (company.filings, 3, "filings"),
@@ -211,7 +213,8 @@ def _sections(runs, prior, *, compact_only=False):
     for run in runs:
         groups, errors, full, compact = defaultdict(list), defaultdict(list), [], []
         for company in sorted(
-            run.companies, key=lambda c: (_KINDS.index(c.kind), _ticker(c.ref), c.ref.cik)
+            run.companies,
+            key=lambda c: (_KINDS.index(c.kind), _text(c.ref.ticker or c.ref.entity_id), c.ref.cik),
         ):
             ticker = _ticker(company.ref)
             groups[company.kind].append(company.ref)
@@ -258,8 +261,10 @@ def _pack(lines):
     return parts(bounded)
 
 
-def digest(runs, day, timezone, prior=(), *, notices=(), pending=0, compact_only=False):
-    """Return messages, shown accessions and the count of runs represented."""
+def digest(
+    runs, day, timezone, prior=(), *, notices=(), pending=0, compact_only=False, check_content=None
+):
+    """Check each candidate before packing and return messages, shown accessions and run count."""
     header = f"Trusty SEC update · {safe(day)} ({safe(timezone)})"
     original = len(runs)
     runs = sorted(runs, key=lambda run: run.run_id)[:MAX_RUNS_PER_DIGEST]
@@ -286,7 +291,10 @@ def digest(runs, day, timezone, prior=(), *, notices=(), pending=0, compact_only
                 lines.append(_DETAIL_HINT)
             if count is not None:
                 lines.append(f"+{total - count} companies — see What's New")
-            return _pack([*lines, PRICES, FOOTER])
+            lines.extend((PRICES, FOOTER))
+            if check_content is not None:
+                check_content(lines)
+            return _pack(lines)
 
         for mode in ("compact",) if compact_only else ("full", "compact"):
             messages = render(mode)

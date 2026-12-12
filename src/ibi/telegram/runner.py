@@ -112,10 +112,10 @@ class PrivateContentError(ValueError):
     """Configured private content appeared in a rendered digest."""
 
 
-def _check_private_content(messages, settings, destinations):
+def _check_private_content(lines, settings, destinations):
     # Credentials are never interpolated. Fail closed if stored display text
     # happens to contain a configured credential or contact.
-    body = "\n".join(messages)
+    body = "\n".join(lines)
     private = (settings.telegram_bot_token.get_secret_value(), settings.sec_user_agent)
     if any(value and safe(value) in body for value in private):
         raise PrivateContentError("Private configuration found in digest")
@@ -126,6 +126,9 @@ def _check_private_content(messages, settings, destinations):
 
 
 def _deliver(settings, day, destinations, factory, dry, sender, clock):
+    def check_content(lines):
+        _check_private_content(lines, settings, destinations)
+
     failed = False
     for slot, chat, fp in destinations:
         start, count = clock(), 0
@@ -156,17 +159,18 @@ def _deliver(settings, day, destinations, factory, dry, sender, clock):
                 options = dict(
                     notices=[*_history_notices(session), *notices],
                     pending=len(ids) - len(runs),
+                    check_content=check_content,
                 )
-                messages, accessions, included = digest(*args, **options)
                 try:
-                    _check_private_content(messages, settings, destinations)
+                    messages, accessions, included = digest(*args, **options)
+                    check_content(messages)
                 except PrivateContentError:
                     log.warning(
                         "Private content detected; retrying digest without company names",
                         extra=log_context(operation="telegram.private_content"),
                     )
                     messages, accessions, included = digest(*args, **options, compact_only=True)
-                    _check_private_content(messages, settings, destinations)
+                    check_content(messages)
                 if dry:
                     print(f"recipient {slot}", *messages, sep="\n")
                     continue
