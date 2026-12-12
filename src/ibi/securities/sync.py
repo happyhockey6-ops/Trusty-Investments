@@ -273,7 +273,7 @@ def check(session):
     for identity, cik in session.execute(
         select(Issuer.issuer_id, Issuer.cik).where(Issuer.issuer_kind == "sec_registrant")
     ):
-        if cik is None or not 1 <= cik <= 9_999_999_999 or identity != issuer_id(cik):
+        if type(cik) is not int or not 1 <= cik <= 9_999_999_999 or identity != issuer_id(cik):
             return 4
     for condition, keys in (
         (

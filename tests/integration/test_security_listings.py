@@ -435,6 +435,8 @@ def test_migration_round_trip_and_downgrade_drops_only_new_table(database):
     refresh(database)
     before_docs = all_rows(engine, SourceDocumentRecord)
     telegram_tables = {"telegram_runs", "telegram_deliveries"}
+    # Security master tables have their own tracked-only migration round trip.
+    command.downgrade(config, "ab6d47c903e1")
     head_tables = set(inspect(engine).get_table_names())
     assert telegram_tables <= head_tables
     command.downgrade(config, "a19e4f683b21")

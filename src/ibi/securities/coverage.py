@@ -8,13 +8,11 @@ from ibi.data_engine.sec_edgar.connector import COMPANYFACTS_URL, SUBMISSIONS_UR
 from ibi.db.models import (
     CoverageRecord,
     Issuer,
-    MetricGenerationRecord,
-    MetricResultRecord,
-    MetricVersionActivationRecord,
     RefreshItemRecord,
     RefreshRunRecord,
     SourceDocumentRecord,
 )
+from ibi.financial_engine.results_store import VersionPair, stored_generation_evidence
 
 
 def batches(session, statement, rows):
@@ -41,7 +39,11 @@ def _archives(session, template):
         for identity, when, doc_id in session.execute(
             _latest(
                 select(Issuer.issuer_id, doc.retrieval_date, doc.id)
-                .join(doc, doc.source_url == before + Issuer.issuer_id + after)
+                .join(
+                    doc,
+                    (Issuer.issuer_id == func.substr(doc.source_url, len(before) + 1, 13))
+                    & (doc.source_url == before + Issuer.issuer_id + after),
+                )
                 .where(doc.source == "SEC EDGAR", doc.content_sha256.is_not(None)),
                 Issuer.issuer_id,
                 doc.retrieval_date.desc(),
@@ -49,48 +51,6 @@ def _archives(session, template):
             )
         )
     }
-
-
-def _metrics(session):
-    generation, result, version = (
-        MetricGenerationRecord,
-        MetricResultRecord,
-        MetricVersionActivationRecord,
-    )
-    active = _latest(
-        select(version.metric_id, version.calculation_version, version.selection_policy_version),
-        version.metric_id,
-        version.id.desc(),
-    ).subquery()
-    current = _latest(
-        select(generation)
-        .outerjoin(active, active.c.metric_id == generation.metric_id)
-        .where(
-            generation.calculation_version == func.coalesce(active.c.calculation_version, "1"),
-            generation.selection_policy_version
-            == func.coalesce(active.c.selection_policy_version, "1"),
-        ),
-        (generation.entity_id, generation.metric_id),
-        generation.id.desc(),
-    ).subquery()
-    # New generations can reference retained result epochs written by older builds.
-    return dict(
-        session.execute(
-            select(current.c.entity_id, func.max(current.c.created_at))
-            .where(
-                select(result.id)
-                .where(
-                    result.entity_id == current.c.entity_id,
-                    result.metric_id == current.c.metric_id,
-                    result.calculation_version == current.c.calculation_version,
-                    result.selection_policy_version == current.c.selection_policy_version,
-                    result.generation_id <= current.c.id,
-                )
-                .exists()
-            )
-            .group_by(current.c.entity_id)
-        ).all()
-    )
 
 
 def _pre_ingestion_failure(item):
@@ -155,7 +115,7 @@ def update_coverage(session, present, latest, now):
     submissions, facts, metrics = (
         _archives(session, SUBMISSIONS_URL),
         _archives(session, COMPANYFACTS_URL),
-        _metrics(session),
+        stored_generation_evidence(session, fallback=VersionPair("1", "1")),
     )
     fields = (
         "status",

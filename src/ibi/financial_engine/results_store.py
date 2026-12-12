@@ -522,6 +522,62 @@ def active_versions(
     return VersionPair(record.calculation_version, record.selection_policy_version)
 
 
+def stored_generation_evidence(session: Session, *, fallback: VersionPair) -> dict[str, datetime]:
+    """Latest generation timestamps with stored epochs, in one read-only query.
+
+    This reports storage coverage. It does not resolve values or attest to
+    current input watermarks. Without an activation, use the caller's pair.
+    """
+    versions = MetricVersionActivationRecord
+    active = select(
+        versions.metric_id,
+        versions.calculation_version,
+        versions.selection_policy_version,
+        func.row_number()
+        .over(partition_by=versions.metric_id, order_by=versions.id.desc())
+        .label("rank"),
+    ).subquery()
+    build = MetricGenerationRecord
+    generation = (
+        select(
+            build,
+            func.row_number()
+            .over(
+                partition_by=(build.entity_id, build.metric_id),
+                order_by=build.id.desc(),
+            )
+            .label("rank"),
+        )
+        .outerjoin(active, (active.c.metric_id == build.metric_id) & (active.c.rank == 1))
+        .where(
+            build.calculation_version
+            == func.coalesce(active.c.calculation_version, fallback.calculation_version),
+            build.selection_policy_version
+            == func.coalesce(active.c.selection_policy_version, fallback.selection_policy_version),
+        )
+        .subquery()
+    )
+    row = MetricResultRecord
+    stored = (
+        select(row.id)
+        .where(
+            row.entity_id == generation.c.entity_id,
+            row.metric_id == generation.c.metric_id,
+            row.calculation_version == generation.c.calculation_version,
+            row.selection_policy_version == generation.c.selection_policy_version,
+            row.generation_id <= generation.c.id,
+        )
+        .exists()
+    )
+    return dict(
+        session.execute(
+            select(generation.c.entity_id, func.max(generation.c.created_at))
+            .where(generation.c.rank == 1, stored)
+            .group_by(generation.c.entity_id)
+        ).all()
+    )
+
+
 def quarantined_fact_ids():
     """Subquery of every quarantined `financial_data.id`, for read models that
     must exclude bad facts without touching the result tables themselves."""
