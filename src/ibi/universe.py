@@ -5,7 +5,6 @@ import json
 import re
 import sys
 from datetime import UTC, datetime
-from unicodedata import category
 
 from sqlalchemy import func, select, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -16,6 +15,7 @@ from ibi.core.types import ConflictingEvidence, Unknown
 from ibi.data_engine.sec_edgar.listings import _ticker_key, resolve_ticker
 from ibi.db.base import get_session_factory, session_scope
 from ibi.db.models import TrackedCompanyRecord
+from ibi.securities.tiers import close_monitor, open_monitor, validate_note
 
 MAX_ACTIVE_TRACKED = 50
 
@@ -65,6 +65,7 @@ def _remove(session: Session, query: str) -> str:
 
     row.active = False
     row.updated_at = row.deactivated_at = datetime.now(UTC)
+    close_monitor(session, row)
     return f"Deactivated {row.ticker} ({row.entity_id})"
 
 
@@ -98,6 +99,7 @@ def _add(session: Session, query: str, note: str | None) -> str:
     row.deactivated_at = None
     if note is not None:
         row.note = note or None
+    open_monitor(session, row, now)
     return f"Tracking {row.ticker} ({row.entity_id})"
 
 
@@ -130,11 +132,7 @@ def main(argv: list[str] | None = None) -> int:
 
         note = getattr(args, "note", None)
         if note is not None:
-            if any(category(char) == "Cc" for char in note):
-                raise ValueError("Note must not contain control characters")
-            note = note.strip()
-            if len(note) > 200:
-                raise ValueError("Note must be at most 200 characters after trimming")
+            note = validate_note(note)
         with maintenance(timeout=0), session_scope() as session:
             # Serialize membership writes across PostgreSQL clients that
             # share the database but use different filesystem locks.

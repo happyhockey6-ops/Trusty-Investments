@@ -22,6 +22,16 @@ from ibi.db.models.provider import ProviderCallRecord
 from ibi.db.models.refresh import RefreshItemRecord, RefreshMetricCheckRecord, RefreshRunRecord
 from ibi.db.models.research import ResearchRecord
 from ibi.db.models.security_listing import SecurityListingRecord
+from ibi.db.models.security_master import (
+    CoverageDataset,
+    CoverageRecord,
+    Issuer,
+    IssuerName,
+    ListingInterval,
+    Security,
+    SyncState,
+    TierAssignment,
+)
 from ibi.db.models.source import SourceDocumentRecord
 from ibi.db.models.telegram import TelegramDelivery, TelegramRefreshReport, TelegramRun
 from ibi.db.models.thesis import ScenarioRecord, ThesisRecord
@@ -29,6 +39,14 @@ from ibi.db.models.tracked_company import TrackedCompanyRecord
 
 __all__ = [
     "AlertRecord",
+    "TierAssignment",
+    "SyncState",
+    "Security",
+    "ListingInterval",
+    "IssuerName",
+    "Issuer",
+    "CoverageRecord",
+    "CoverageDataset",
     "DecisionRecord",
     "EntityRecord",
     "EventRecord",
