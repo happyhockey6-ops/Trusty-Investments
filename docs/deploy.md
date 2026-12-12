@@ -299,3 +299,20 @@ To revoke access, stop the service, remove the recipient from .env and recreate
 the service with the profile enabled. To rotate the token, revoke it in BotFather,
 replace it privately and recreate the service. A token or recipient change
 starts fresh delivery history for that fingerprint, including recent filings.
+
+### Before production
+
+Telegram bounds each run's protected text to 2,000 UTF-16 code units after
+escaping. It keeps run IDs, completeness, error categories and exact counts,
+with fewer reasons or tickers shown when needed. Running and out-of-order
+notices show up to five detailed entries each and count the remaining runs.
+
+If the privacy guard detects configured credentials in a report, Telegram
+renders it once more without company names and checks it again. A report that
+still contains private configuration or cannot fit safely stays eligible
+without recording successful receipts. Delivery remains at least once, so
+messages already accepted by Telegram may repeat after a partial failure.
+
+This change enables no timers or production deployment. Before increasing
+intensive monitoring beyond 50 companies, PR-3c must pass independent review
+and be merged. Any increase to that limit requires a separate change.

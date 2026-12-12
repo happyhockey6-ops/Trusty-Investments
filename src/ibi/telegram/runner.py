@@ -53,17 +53,24 @@ def complete(settings, day):
 def _history_notices(session):
     run = RefreshRunRecord
     latest = session.scalar(select(func.max(run.id)).where(run.status != "running"))
-    lines = []
-    for run_id in session.scalars(select(run.id).where(run.status == "running").order_by(run.id)):
-        lines.append(f"Refresh #{run_id} is still in progress; it will be reported once finished.")
-        if latest is not None and run_id < latest:
-            lines.append(f"Refresh history is out of order: run #{run_id} is still running")
-            log.warning(
-                "Refresh #%d is running before terminal refresh #%d",
-                run_id,
-                latest,
-                extra=log_context(operation="telegram.refresh_order"),
-            )
+    running = list(session.scalars(select(run.id).where(run.status == "running").order_by(run.id)))
+    out_of_order = [run_id for run_id in running if latest is not None and run_id < latest]
+    lines = [
+        f"Refresh #{run_id} is still in progress; it will be reported once finished."
+        for run_id in running[:5]
+    ]
+    if len(running) > 5:
+        lines.append(f"+{len(running) - 5} more refresh runs in progress")
+    for run_id in out_of_order[:5]:
+        lines.append(f"Refresh history is out of order: run #{run_id} is still running")
+        log.warning(
+            "Refresh #%d is running before terminal refresh #%d",
+            run_id,
+            latest,
+            extra=log_context(operation="telegram.refresh_order"),
+        )
+    if len(out_of_order) > 5:
+        lines.append(f"+{len(out_of_order) - 5} more out-of-order refresh runs")
     return lines
 
 
@@ -101,17 +108,21 @@ def _failure_category(error):
     return "processing"
 
 
+class PrivateContentError(ValueError):
+    """Configured private content appeared in a rendered digest."""
+
+
 def _check_private_content(messages, settings, destinations):
     # Credentials are never interpolated. Fail closed if stored display text
     # happens to contain a configured credential or contact.
     body = "\n".join(messages)
     private = (settings.telegram_bot_token.get_secret_value(), settings.sec_user_agent)
     if any(value and safe(value) in body for value in private):
-        raise ValueError("Private configuration found in digest")
+        raise PrivateContentError("Private configuration found in digest")
     if any(
         re.search(rf"(?<![0-9]){re.escape(chat)}(?![0-9])", body) for _, chat, _ in destinations
     ):
-        raise ValueError("Private configuration found in digest")
+        raise PrivateContentError("Private configuration found in digest")
 
 
 def _deliver(settings, day, destinations, factory, dry, sender, clock):
@@ -141,15 +152,21 @@ def _deliver(settings, day, destinations, factory, dry, sender, clock):
                     load_run(session, run_id, company_ciks=ciks)
                     for run_id in ids[:MAX_RUNS_PER_DIGEST]
                 ]
-                messages, accessions, included = digest(
-                    runs,
-                    day,
-                    settings.telegram_timezone,
-                    _prior_deliveries(session, fp, runs),
+                args = (runs, day, settings.telegram_timezone, _prior_deliveries(session, fp, runs))
+                options = dict(
                     notices=[*_history_notices(session), *notices],
                     pending=len(ids) - len(runs),
                 )
-                _check_private_content(messages, settings, destinations)
+                messages, accessions, included = digest(*args, **options)
+                try:
+                    _check_private_content(messages, settings, destinations)
+                except PrivateContentError:
+                    log.warning(
+                        "Private content detected; retrying digest without company names",
+                        extra=log_context(operation="telegram.private_content"),
+                    )
+                    messages, accessions, included = digest(*args, **options, compact_only=True)
+                    _check_private_content(messages, settings, destinations)
                 if dry:
                     print(f"recipient {slot}", *messages, sep="\n")
                     continue
