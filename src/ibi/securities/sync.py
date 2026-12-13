@@ -19,7 +19,13 @@ from ibi.db.models import (
     TrackedCompanyRecord,
 )
 from ibi.securities.coverage import batches, update_coverage
-from ibi.securities.tiers import issuer_id, lock_table, open_assignments, tracked_issuer_values
+from ibi.securities.tiers import (
+    issuer_id,
+    lock_table,
+    monitor_end,
+    open_assignments,
+    tracked_issuer_values,
+)
 
 
 def snapshots():
@@ -247,9 +253,7 @@ def _reconcile_monitors(session, now):
         (
             dict(
                 id=assignment,
-                ended_at=deactivated
-                if (deactivated is not None and _utc(deactivated) >= _utc(assigned))
-                else now,
+                ended_at=monitor_end(assigned, deactivated) if deactivated is not None else now,
             )
             for assignment, assigned, deactivated in orphaned
         ),

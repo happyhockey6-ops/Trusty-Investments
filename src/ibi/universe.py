@@ -87,6 +87,7 @@ def _add(session: Session, query: str, note: str | None) -> str:
     if active >= MAX_ACTIVE_TRACKED:
         raise ValueError(f"Active company limit reached ({MAX_ACTIVE_TRACKED}). Remove one first.")
 
+    previous_end = row.deactivated_at if row is not None else None
     if row is None:
         row = TrackedCompanyRecord(cik=listing.cik, added_at=now)
         session.add(row)
@@ -99,7 +100,7 @@ def _add(session: Session, query: str, note: str | None) -> str:
     row.deactivated_at = None
     if note is not None:
         row.note = note or None
-    open_monitor(session, row, now)
+    open_monitor(session, row, now, previous_end=previous_end)
     return f"Tracking {row.ticker} ({row.entity_id})"
 
 

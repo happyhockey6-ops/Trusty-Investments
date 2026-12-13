@@ -109,9 +109,12 @@ redeploying the new code, run ordinary manual `python -m ibi.securities sync`
 to reconcile T3 membership, then run `python -m ibi.securities sync --check`.
 Monitor assignments created by reconciliation carry the provenance reason
 “Reconciled from tracked_companies; membership change made without tier history”.
-The repair restores current membership without reconstructing unavailable
-membership history during the rollback. New universe commands require the
-upgraded schema.
+If a legacy deactivation left a monitor interval open, re-adding the company
+closes that interval at the recorded deactivation and opens a new one with the
+reason “Reopened after membership change made without tier history”. Both
+re-add and sync clamp a recorded deactivation to the assignment start if
+it predates that start. Unrecoverable membership history remains incomplete.
+New universe commands require the upgraded schema.
 
 A future production change requires separate owner authorization in this
 order: verified backup → migrate → deploy → manual sync. PR-4a enables no

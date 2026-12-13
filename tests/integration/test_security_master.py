@@ -27,7 +27,7 @@ from ibi.db.models import (
 from ibi.financial_engine import results_store
 from ibi.securities import __main__ as cli
 from ibi.securities import reads, sync
-from ibi.securities.tiers import issuer_id
+from ibi.securities.tiers import issuer_id, open_monitor
 from tests.integration.test_sec_refresh import harness as harness
 from tests.integration.test_security_listings import T0, all_rows, payload, refresh
 from tests.integration.test_security_listings import database as database
@@ -485,17 +485,35 @@ def _legacy_deactivate(session, cik, when):
     row.deactivated_at = row.updated_at = when
 
 
-def test_universe_recovers_old_code_add_and_remove(database, engine, capsys):
+@pytest.mark.parametrize("ordered_deactivation", [True, False])
+def test_universe_recovers_old_code_add_and_remove(database, engine, capsys, ordered_deactivation):
     snapshot(database, 0, (1, "Fixture 1", "T1", None))
     assert universe.main(["add", "1"]) == 0
     apply(engine)
     (original,) = all_rows(engine, TierAssignment)
+    deactivated = datetime.now(UTC) if ordered_deactivation else T0
     with Session(engine) as session, session.begin():
-        _legacy_deactivate(session, 1, datetime.now(UTC))
+        _legacy_deactivate(session, 1, deactivated)
     capsys.readouterr()
     assert universe.main(["add", "1"]) == 0
     assert capsys.readouterr().out == "Tracking T1 (CIK0000000001)\n"
-    assert all_rows(engine, TierAssignment) == [original]
+    closed, reopened = all_rows(engine, TierAssignment)
+    assert closed._asdict() == dict(original._asdict(), ended_at=closed.ended_at)
+    assert closed.ended_at.replace(tzinfo=UTC) == max(
+        deactivated, original.assigned_at.replace(tzinfo=UTC)
+    )
+    assert (
+        reopened.issuer_id,
+        reopened.track,
+        reopened.tier,
+        reopened.source,
+        reopened.ended_at,
+    ) == (issuer_id(1), "monitor", "T3", "universe", None)
+    assert reopened.assigned_at > closed.ended_at
+    assert reopened.reason == "Reopened after membership change made without tier history"
+    with statements(engine) as sql:
+        assert apply(engine)["t3_reconciled"] == 0
+    assert not {kind for kind, _ in sql} & {"INSERT", "UPDATE", "DELETE"}
     with Session(engine) as session:
         assert sync.check(session) == 0
 
@@ -506,9 +524,23 @@ def test_universe_recovers_old_code_add_and_remove(database, engine, capsys):
     assert universe.main(["remove", "2"]) == 0
     assert capsys.readouterr().out == "Deactivated T2 (CIK0000000002)\n"
     assert universe.main(["add", "2"]) == 0
+    (first_monitor,) = [
+        row for row in all_rows(engine, TierAssignment) if row.issuer_id == issuer_id(2)
+    ]
+    assert first_monitor.ended_at is None and first_monitor.reason is None
     assert apply(engine)["t3_reconciled"] == 0
     with Session(engine) as session:
         assert sync.check(session) == 0
+
+
+def test_open_monitor_without_previous_end_reuses_assignment(database, engine):
+    snapshot(database, 0, (1, "Fixture 1", "T1", None))
+    assert universe.main(["add", "1"]) == 0
+    original = all_rows(engine, TierAssignment)
+    with statements(engine) as sql, Session(engine) as session, session.begin():
+        open_monitor(session, session.get(TrackedCompanyRecord, 1), datetime.now(UTC))
+    assert all_rows(engine, TierAssignment) == original
+    assert not {kind for kind, _ in sql} & {"INSERT", "UPDATE", "DELETE"}
 
 
 @pytest.mark.parametrize("ordered_deactivation", [True, False])
@@ -577,7 +609,7 @@ def test_sync_repairs_legacy_membership_drift_atomically(
     if ordered_deactivation:
         assert closed.ended_at.replace(tzinfo=UTC) == deactivated
     else:
-        assert closed.ended_at == opened.assigned_at > closed.assigned_at
+        assert closed.ended_at == closed.assigned_at < opened.assigned_at
     assert (opened.issuer_id, opened.track, opened.tier, opened.source, opened.ended_at) == (
         issuer_id(2),
         "monitor",

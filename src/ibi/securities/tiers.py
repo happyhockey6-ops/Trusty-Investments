@@ -75,19 +75,39 @@ def _monitor_for(session, identity):
     ).one_or_none()
 
 
-def open_monitor(session, tracked, now):
+def monitor_end(assigned_at, deactivated_at):
+    """Clamp a recorded removal to the start of the interval, in UTC."""
+    return max(
+        value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
+        for value in (assigned_at, deactivated_at)
+    )
+
+
+def open_monitor(session, tracked, now, *, previous_end=None):
     values = tracked_issuer_values(tracked, now)
     identity = values["issuer_id"]
     lock_table(session, "LOCK TABLE issuers IN SHARE ROW EXCLUSIVE MODE")
     if session.get(Issuer, identity) is None:
         session.add(Issuer(**values))
         session.flush()
-    if _monitor_for(session, identity) is None:
-        session.add(
-            TierAssignment(
-                issuer_id=identity, track="monitor", tier="T3", assigned_at=now, source="universe"
-            )
+    existing = _monitor_for(session, identity)
+    reason = None
+    if existing is not None:
+        if previous_end is None:
+            return
+        existing.ended_at = monitor_end(existing.assigned_at, previous_end)
+        session.flush()
+        reason = "Reopened after membership change made without tier history"
+    session.add(
+        TierAssignment(
+            issuer_id=identity,
+            track="monitor",
+            tier="T3",
+            assigned_at=now,
+            source="universe",
+            reason=reason,
         )
+    )
 
 
 def close_monitor(session, tracked):
