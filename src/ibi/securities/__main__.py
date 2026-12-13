@@ -44,12 +44,16 @@ def main(argv=None):
             return 0
         with maintenance(timeout=0), session_scope() as session:
             if args.command == "tier":
-                change_base(session, args.identifier, getattr(args, "tier", None), args.reason)
-                return 0
-            if args.check:
-                return check(session)
-            result = sync(session, rebuild=args.rebuild)
-        print(" ".join(f"{key}={value}" for key, value in result.items()))
+                message = change_base(
+                    session, args.identifier, getattr(args, "tier", None), args.reason
+                )
+            elif args.check:
+                return check(session, report=print)
+            else:
+                result = sync(session, rebuild=args.rebuild)
+                message = " ".join(f"{key}={value}" for key, value in result.items())
+        if message:
+            print(message)
         return 0
     except TimeoutError:
         print("Maintenance lock busy", file=sys.stderr)

@@ -300,12 +300,21 @@ def test_tier_commands_history_cap_and_universe_lifecycle(database, engine, monk
         ),
     )
     assert cli.main(["sync", "--check"]) == 3
+    assert capsys.readouterr().out == "stale: 1 snapshots not applied\n"
     assert cli.main(["sync"]) == cli.main(["sync", "--check"]) == 0
     assert cli.main(["tier", "set", "AMB", "T2", "--reason", "test"]) == 2
     assert "CIK0000000001, CIK0000000002" in capsys.readouterr().err
     assert cli.main(["tier", "set", "1", "T1", "--reason", "first"]) == 0
     first = all_rows(engine, TierAssignment)[0]
-    assert cli.main(["tier", "set", "1", "T1", "--reason", "idempotent"]) == 0
+    capsys.readouterr()
+    with statements(engine) as sql:
+        assert cli.main(["tier", "set", "1", "T1", "--reason", "idempotent"]) == 0
+        assert cli.main(["tier", "clear", "2", "--reason", "idempotent"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "Base tier T1 already assigned",
+        "No active base tier to clear",
+    ]
+    assert not {kind for kind, _ in sql} & {"INSERT", "UPDATE", "DELETE"}
     assert cli.main(["tier", "clear", "1", "--reason", "bad\nreason"]) == 2
     assert all_rows(engine, TierAssignment) == [first]
     for cik in range(1, 51):
@@ -441,6 +450,7 @@ def test_security_master_full_snapshot_replay_budget(database, engine, capsys):
         issuers=size,
         open_intervals=size,
         coverage_changed=4 * size,
+        t3_reconciled=0,
     )
     # First directory load and coverage cost batches proportional to their
     # size; continuation snapshots have a much smaller fixed statement budget.
@@ -451,3 +461,194 @@ def test_security_master_full_snapshot_replay_budget(database, engine, capsys):
         assert session.scalar(select(func.count()).select_from(ListingInterval)) == size + churn * (
             snapshots - 1
         )
+
+
+def _legacy_track(session, cik, source_id):
+    now = datetime.now(UTC)
+    session.add(
+        TrackedCompanyRecord(
+            cik=cik,
+            entity_id=issuer_id(cik),
+            ticker=f"T{cik}",
+            name=f"Fixture {cik}",
+            source_document_id=source_id,
+            active=True,
+            added_at=now,
+            updated_at=now,
+        )
+    )
+
+
+def _legacy_deactivate(session, cik, when):
+    row = session.get(TrackedCompanyRecord, cik)
+    row.active = False
+    row.deactivated_at = row.updated_at = when
+
+
+def test_universe_recovers_old_code_add_and_remove(database, engine, capsys):
+    source = snapshot(database, 0, (1, "Fixture 1", "T1", None), (2, "Fixture 2", "T2", None))
+    assert universe.main(["add", "1"]) == 0
+    (original,) = all_rows(engine, TierAssignment)
+    with Session(engine) as session, session.begin():
+        _legacy_deactivate(session, 1, datetime.now(UTC))
+        _legacy_track(session, 2, source.source_document_id)
+    with Session(engine) as session:
+        assert session.get(Issuer, issuer_id(2)) is None
+    capsys.readouterr()
+    assert universe.main(["add", "1"]) == 0
+    assert capsys.readouterr().out == "Tracking T1 (CIK0000000001)\n"
+    assert all_rows(engine, TierAssignment) == [original]
+    assert universe.main(["remove", "2"]) == 0
+    assert capsys.readouterr().out == "Deactivated T2 (CIK0000000002)\n"
+    with Session(engine) as session:
+        assert sync.check(session) == 3  # Membership is consistent, snapshots unapplied.
+    assert apply(engine)["t3_reconciled"] == 0
+    with Session(engine) as session:
+        assert sync.check(session) == 0
+    assert universe.main(["add", "2"]) == 0
+    assert apply(engine)["t3_reconciled"] == 0
+    with Session(engine) as session:
+        assert sync.check(session) == 0
+
+
+@pytest.mark.parametrize("ordered_deactivation", [True, False])
+def test_sync_repairs_legacy_membership_drift_atomically(
+    database, engine, monkeypatch, capsys, ordered_deactivation
+):
+    monkeypatch.setattr(cli, "maintenance", universe.maintenance)
+    source = snapshot(database, 0, (1, "Fixture 1", "T1", None))
+    assert universe.main(["add", "1"]) == 0
+    apply(engine)
+    deactivated = datetime.now(UTC) if ordered_deactivation else T0
+    with Session(engine) as session, session.begin():
+        _legacy_deactivate(session, 1, deactivated)
+        _legacy_track(session, 2, source.source_document_id)
+    snapshot(database, 1, (1, "Changed fixture", "NEW1", None))
+    capsys.readouterr()
+    with statements(engine) as sql:
+        assert cli.main(["sync", "--check"]) == 4
+    assert capsys.readouterr().out == "inconsistent: T3 membership\n"
+    assert all(kind not in {"INSERT", "UPDATE", "DELETE"} for kind, _ in sql)
+    tables = (
+        Issuer,
+        IssuerName,
+        Security,
+        ListingInterval,
+        TrackedCompanyRecord,
+        TierAssignment,
+        CoverageRecord,
+        SyncState,
+    )
+    before = [all_rows(engine, model) for model in tables]
+
+    batches = sync.batches
+
+    def fail_during_repair(session, statement, rows):
+        batches(session, statement, rows)
+        if statement.is_update and statement.table.name == "tier_assignments":
+            raise RuntimeError("fixture reconciliation failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sync, "batches", fail_during_repair)
+        with pytest.raises(RuntimeError, match="fixture reconciliation failure"):
+            apply(engine)
+    assert [all_rows(engine, model) for model in tables] == before
+
+    lock_sql = []
+
+    def capture_locks(conn, cursor, statement, *args):
+        if statement.startswith("LOCK TABLE"):
+            lock_sql.append(statement)
+
+    event.listen(engine, "before_cursor_execute", capture_locks)
+    try:
+        assert cli.main(["sync"]) == 0
+    finally:
+        event.remove(engine, "before_cursor_execute", capture_locks)
+    if engine.dialect.name == "postgresql":
+        assert lock_sql == [
+            f"LOCK TABLE {table} IN SHARE ROW EXCLUSIVE MODE"
+            for table in ("tracked_companies", "issuers", "tier_assignments")
+        ]
+    assert "t3_reconciled=2" in capsys.readouterr().out
+    assert cli.main(["sync", "--check"]) == 0
+    assert capsys.readouterr().out == "current: 2 snapshots applied\n"
+    closed, opened = all_rows(engine, TierAssignment)
+    if ordered_deactivation:
+        assert closed.ended_at.replace(tzinfo=UTC) == deactivated
+    else:
+        assert closed.ended_at == opened.assigned_at > closed.assigned_at
+    assert (opened.issuer_id, opened.track, opened.tier, opened.source, opened.ended_at) == (
+        issuer_id(2),
+        "monitor",
+        "T3",
+        "universe",
+        None,
+    )
+    assert opened.reason == (
+        "Reconciled from tracked_companies; membership change made without tier history"
+    )
+    assert all_rows(engine, TrackedCompanyRecord) == before[4]
+    never_listed = _current(engine)[issuer_id(2), "sec_listing"]
+    assert (
+        never_listed.reason_code,
+        never_listed.evidence_as_of,
+        never_listed.evidence_source_document_id,
+    ) == ("absent_from_latest_snapshot", None, None)
+    with statements(engine) as sql:
+        assert apply(engine)["t3_reconciled"] == 0
+    assert not {kind for kind, _ in sql} & {"INSERT", "UPDATE", "DELETE"}
+
+
+def test_listing_coverage_only_changes_on_presence_or_origin(database, engine):
+    rows = [(cik, f"Issuer {cik}", f"T{cik}", None) for cik in range(1, 101)]
+    first = snapshot(database, 0, *rows)
+    apply(engine)
+    initial = all_rows(engine, CoverageRecord)
+    rows[0] = (1, "Issuer 1", "CHANGE", None)
+    snapshot(database, 1, *rows)
+    assert apply(engine)["coverage_changed"] == 0
+    assert all_rows(engine, CoverageRecord) == initial
+    absent = snapshot(database, 2, *rows[1:])
+    assert apply(engine)["coverage_changed"] == 1
+    listing = _current(engine)[issuer_id(1), "sec_listing"]
+    assert listing.reason_code == "absent_from_latest_snapshot"
+    assert listing.evidence_source_document_id == absent.source_document_id
+    assert _current(engine)[issuer_id(2), "sec_listing"].evidence_source_document_id == (
+        first.source_document_id
+    )
+    state, records = canonical(engine), all_rows(engine, CoverageRecord)
+    assert apply(engine, rebuild=True)["coverage_changed"] == 0
+    assert canonical(engine) == state and all_rows(engine, CoverageRecord) == records
+    with statements(engine) as sql:
+        assert apply(engine)["coverage_changed"] == 0
+    assert not {kind for kind, _ in sql} & {"INSERT", "UPDATE", "DELETE"}
+
+
+def test_listing_presence_origin_handles_share_classes_gaps_and_late_rebuild(database, engine):
+    old = snapshot(database, 0, (1, "Issuer", "OLD", None))
+    snapshot(database, 1, (1, "Issuer", "OLD", None), (1, "Issuer", "CLASS1", None))
+    snapshot(database, 2, (1, "Issuer", "CLASS1", None), (1, "Issuer", "CLASS2", None))
+    snapshot(database, 3, (1, "Issuer", "NEW", None))
+    apply(engine)
+
+    def current():
+        return _current(engine)[issuer_id(1), "sec_listing"]
+
+    assert current().evidence_source_document_id == old.source_document_id
+    missing = snapshot(database, 4, (2, "Other", "OTHER", None))
+    apply(engine)
+    assert current().evidence_source_document_id == missing.source_document_id
+    returned = snapshot(database, 6, (1, "Issuer", "NEW", None))
+    apply(engine)
+    before = current()
+    assert before.evidence_source_document_id == returned.source_document_id
+    late = snapshot(database, 5, (1, "Issuer", "LATE", None))
+    assert apply(engine)["mode"] == "rebuild"
+    assert current().evidence_source_document_id == late.source_document_id
+    when = before.recorded_at.replace(tzinfo=UTC)
+    with Session(engine) as session:
+        evidence = {
+            row["dataset"]: row for row in reads.coverage_known_at(session, issuer_id(1), when)
+        }
+    assert evidence["sec_listing"]["evidence_source_document_id"] == returned.source_document_id

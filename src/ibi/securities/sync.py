@@ -3,7 +3,7 @@
 from collections import defaultdict
 from datetime import UTC, datetime
 
-from sqlalchemy import delete, func, insert, select, tuple_, update
+from sqlalchemy import delete, func, insert, or_, select, tuple_, update
 
 from ibi.data_engine.sec_edgar.listings import LISTINGS_URL, _ticker_key
 from ibi.db.models import (
@@ -19,7 +19,7 @@ from ibi.db.models import (
     TrackedCompanyRecord,
 )
 from ibi.securities.coverage import batches, update_coverage
-from ibi.securities.tiers import issuer_id, lock_table
+from ibi.securities.tiers import issuer_id, lock_table, open_assignments, tracked_issuer_values
 
 
 def snapshots():
@@ -205,8 +205,62 @@ def _apply(session, opened, previous, observation):
     batches(session, insert(interval), intervals)
 
 
+def _reconcile_monitors(session, now):
+    tracked, tier = TrackedCompanyRecord, TierAssignment
+    opened = open_assignments().where(tier.track == "monitor")
+    missing = session.execute(
+        select(tracked, Issuer.issuer_id)
+        .outerjoin(Issuer, Issuer.issuer_id == tracked.entity_id)
+        .where(tracked.active, ~opened.where(tier.issuer_id == tracked.entity_id).exists())
+    ).all()
+    orphaned = session.execute(
+        opened.with_only_columns(tier.id, tier.assigned_at, tracked.deactivated_at)
+        .outerjoin(tracked, tracked.entity_id == tier.issuer_id)
+        .where(or_(tracked.cik.is_(None), ~tracked.active))
+    ).all()
+
+    issuers = []
+    for company, identity in missing:
+        values = tracked_issuer_values(company, now)
+        if identity is None:
+            issuers.append(values)
+    batches(session, insert(Issuer), issuers)
+    batches(
+        session,
+        insert(tier),
+        (
+            dict(
+                issuer_id=company.entity_id,
+                track="monitor",
+                tier="T3",
+                source="universe",
+                assigned_at=now,
+                reason="Reconciled from tracked_companies; "
+                "membership change made without tier history",
+            )
+            for company, _ in missing
+        ),
+    )
+    batches(
+        session,
+        update(tier),
+        (
+            dict(
+                id=assignment,
+                ended_at=deactivated
+                if (deactivated is not None and _utc(deactivated) >= _utc(assigned))
+                else now,
+            )
+            for assignment, assigned, deactivated in orphaned
+        ),
+    )
+    return len(missing) + len(orphaned)
+
+
 def sync(session, *, rebuild=False):
+    lock_table(session, "LOCK TABLE tracked_companies IN SHARE ROW EXCLUSIVE MODE")
     lock_table(session, "LOCK TABLE issuers IN SHARE ROW EXCLUSIVE MODE")
+    lock_table(session, "LOCK TABLE tier_assignments IN SHARE ROW EXCLUSIVE MODE")
     state = session.get(SyncState, 1)
     history = list(session.execute(snapshots()))
     watermark = (state.synced_retrieval_at, state.synced_source_document_id)
@@ -234,9 +288,8 @@ def sync(session, *, rebuild=False):
         _apply(session, opened, previous, observation)
         previous = observation[1]
     now = datetime.now(UTC)
-    changed = update_coverage(
-        session, {key[0] for key in opened}, history[-1] if history else None, now
-    )
+    reconciled = _reconcile_monitors(session, now)
+    changed = update_coverage(session, now)
     mode = "rebuild" if rebuild else "incremental"
     if pending or rebuild or changed:
         state.synced_retrieval_at, state.synced_source_document_id = (
@@ -250,10 +303,15 @@ def sync(session, *, rebuild=False):
         issuers=session.scalar(select(func.count()).select_from(Issuer)),
         open_intervals=len(opened),
         coverage_changed=changed,
+        t3_reconciled=reconciled,
     )
 
 
-def check(session):
+def check(session, *, report=lambda _: None):
+    def inconsistent(name):
+        report(f"inconsistent: {name}")
+        return 4
+
     active = set(
         session.execute(
             select(TrackedCompanyRecord.cik, TrackedCompanyRecord.entity_id).where(
@@ -269,18 +327,20 @@ def check(session):
         )
     )
     if active != monitors:
-        return 4
+        return inconsistent("T3 membership")
     for identity, cik in session.execute(
         select(Issuer.issuer_id, Issuer.cik).where(Issuer.issuer_kind == "sec_registrant")
     ):
         if type(cik) is not int or not 1 <= cik <= 9_999_999_999 or identity != issuer_id(cik):
-            return 4
-    for condition, keys in (
+            return inconsistent("SEC issuer identity")
+    for name, condition, keys in (
         (
+            "current coverage",
             CoverageRecord.superseded_at.is_(None),
             (CoverageRecord.issuer_id, CoverageRecord.dataset),
         ),
         (
+            "open listing intervals",
             ListingInterval.ended_at.is_(None),
             (ListingInterval.cik, ListingInterval.ticker_key, ListingInterval.exchange),
         ),
@@ -288,15 +348,18 @@ def check(session):
         if session.scalar(
             select(func.count()).where(condition).group_by(*keys).having(func.count() > 1).limit(1)
         ):
-            return 4
+            return inconsistent(name)
     state = session.get(SyncState, 1)
     if state is None:
-        return 4
+        return inconsistent("missing sync state")
     history = list(session.execute(snapshots()))
     current = (state.synced_retrieval_at, state.synced_source_document_id)
-    return (
-        0
-        if len(history) == state.snapshots_applied
-        and current == (history[-1] if history else (None, None))
-        else 3
-    )
+    if len(history) == state.snapshots_applied and current == (
+        history[-1] if history else (None, None)
+    ):
+        report(f"current: {len(history)} snapshots applied")
+        return 0
+    newer = sum(current[0] is None or point > current for point in history)
+    pending = newer + max(0, len(history) - newer - state.snapshots_applied)
+    report(f"stale: {pending} snapshots not applied" if pending else "stale: snapshot watermark")
+    return 3

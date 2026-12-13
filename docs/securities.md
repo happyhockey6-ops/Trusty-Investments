@@ -42,8 +42,8 @@ python -m ibi.securities tier list --tier T2
 Tier edits accept an exact CIK or a unique current listing ticker. Use the
 CIK for ambiguous or absent tickers. A set stores the trimmed reason on the
 new assignment. Clear requires a reason and closes the interval without
-overwriting its original assignment reason. Setting the same tier is
-idempotent.
+overwriting its original assignment reason. Setting the same tier or clearing
+an already empty base assignment reports that no change was needed.
 
 ## Manual sync and coverage
 
@@ -56,11 +56,11 @@ python -m ibi.securities sync --check
 Sync uses committed `source_documents` and `security_listings` rows, ordered
 by UTC retrieval time and source-document ID. A newly discovered earlier
 snapshot triggers a transactional rebuild. It retains all issuers, tiers and
-coverage history and replays the derived names and listings. Listing and
-security IDs are anchored to the stored listing row that opened them. A
-rebuild that changes the inferred origin can therefore change a lineage ID.
-The CIK remains the stable issuer identity. Sync prints aggregate counts only
-and performs no network requests or raw-archive file reads.
+coverage history and replays the derived names and listings. Security IDs
+and listing-interval primary keys are rebuild-scoped projection identifiers.
+Keep them out of URLs and persisted external references. Use the issuer CIK
+for stable identity. Sync prints aggregate counts, including
+`t3_reconciled`, and performs no network requests or raw-archive file reads.
 
 The four configured datasets are SEC listings, submissions, companyfacts,
 and calculated metrics. Coverage records distinguish available, missing,
@@ -75,18 +75,25 @@ private funding have registry entries only and should display
 “Not available — no source configured”.
 
 Coverage changes close the old record and append a new one. Repeating a sync
-with unchanged evidence writes nothing. Listing knowledge uses processed
-snapshot observations and comparison by UTC time. Coverage knowledge begins
-when Trusty records the evidence during sync, even if the source was
-retrieved earlier. Historical coverage uses interval bounds on
-`recorded_at` and `superseded_at`. These timestamps describe Trusty's
-knowledge, not dates of legal listing changes.
+with unchanged evidence writes nothing. SEC listing coverage points to the
+snapshot where the current status began. Ticker or share-class changes within
+continuous presence keep the existing coverage origin. For an absent issuer,
+the origin is the snapshot that closed the last listing interval. Issuers
+that have never appeared have no listing evidence timestamp or source ID.
+
+`listings_known_at` queries SEC snapshot retrieval and observation timestamps.
+A late-imported snapshot can therefore change a historical
+observation-time result after replay. `coverage_known_at` queries Trusty's
+recorded knowledge using `recorded_at` and `superseded_at`. A later recording
+does not change what the coverage query returns for an earlier knowledge time.
+The timestamps do not establish dates of legal listing changes.
 
 Write commands take the shared maintenance lock immediately. Exit codes are
 0 for success, 1 for a lock-access, database, or sync evidence error, 2 for
 invalid command input, and 75 for a busy lock. The read-only `sync --check`
-also returns 3 for a stale watermark or 4 for inconsistent state. Use the
-same maintenance-lock path as the other Trusty tools.
+also returns 3 for a stale watermark or 4 for inconsistent state. Its output
+names only the failed check or reports aggregate snapshot status. Use the same
+maintenance-lock path as the other Trusty tools.
 
 ## Migration and rollback
 
@@ -96,10 +103,15 @@ The backfill records no earlier membership history. Apply stored listing
 snapshot history through manual sync.
 
 For rollback, revert the code before downgrading the schema. The downgrade
-removes only PR-4a tables. Legacy code is safe against the upgraded schema,
-although its universe edits do not maintain T3 history. New code against the
-downgraded schema is unsupported because universe add/remove requires the
-new tables.
+removes only PR-4a tables. Legacy code can operate temporarily against the
+upgraded schema. Its universe edits leave T3 history incomplete. After
+redeploying the new code, run ordinary manual `python -m ibi.securities sync`
+to reconcile T3 membership, then run `python -m ibi.securities sync --check`.
+Monitor assignments created by reconciliation carry the provenance reason
+“Reconciled from tracked_companies; membership change made without tier history”.
+The repair restores current membership without reconstructing unavailable
+membership history during the rollback. New universe commands require the
+upgraded schema.
 
 A future production change requires separate owner authorization in this
 order: verified backup → migrate → deploy → manual sync. PR-4a enables no

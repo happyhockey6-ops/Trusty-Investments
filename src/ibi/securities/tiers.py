@@ -53,37 +53,47 @@ def effective_tier():
     )
 
 
-def open_monitor(session, tracked, now):
+def tracked_issuer_values(tracked, now):
     identity = issuer_id(tracked.cik)
     if tracked.entity_id != identity:
         raise ValueError("Tracked CIK and entity identity disagree")
-    lock_table(session, "LOCK TABLE issuers IN SHARE ROW EXCLUSIVE MODE")
-    if session.get(Issuer, identity) is None:
-        session.add(
-            Issuer(
-                issuer_id=identity,
-                cik=tracked.cik,
-                issuer_kind="sec_registrant",
-                current_name=tracked.name,
-                first_observed_at=now,
-                first_source_document_id=tracked.source_document_id,
-            )
-        )
-        session.flush()
-    session.add(
-        TierAssignment(
-            issuer_id=identity, track="monitor", tier="T3", assigned_at=now, source="universe"
-        )
+    return dict(
+        issuer_id=identity,
+        cik=tracked.cik,
+        issuer_kind="sec_registrant",
+        current_name=tracked.name,
+        first_observed_at=now,
+        first_source_document_id=tracked.source_document_id,
     )
 
 
-def close_monitor(session, tracked):
-    row = session.scalars(
+def _monitor_for(session, identity):
+    return session.scalars(
         open_assignments().where(
-            TierAssignment.issuer_id == tracked.entity_id, TierAssignment.track == "monitor"
+            TierAssignment.issuer_id == identity, TierAssignment.track == "monitor"
         )
-    ).one()
-    row.ended_at = tracked.deactivated_at
+    ).one_or_none()
+
+
+def open_monitor(session, tracked, now):
+    values = tracked_issuer_values(tracked, now)
+    identity = values["issuer_id"]
+    lock_table(session, "LOCK TABLE issuers IN SHARE ROW EXCLUSIVE MODE")
+    if session.get(Issuer, identity) is None:
+        session.add(Issuer(**values))
+        session.flush()
+    if _monitor_for(session, identity) is None:
+        session.add(
+            TierAssignment(
+                issuer_id=identity, track="monitor", tier="T3", assigned_at=now, source="universe"
+            )
+        )
+
+
+def close_monitor(session, tracked):
+    row = _monitor_for(session, tracked.entity_id)
+    if row is not None:
+        row.ended_at = tracked.deactivated_at
 
 
 def resolve_issuer(session, query):
@@ -117,7 +127,7 @@ def change_base(session, query, tier, reason):
     )
     old = session.scalars(active).one_or_none()
     if (old.tier if old else None) == tier:
-        return
+        return f"Base tier {tier} already assigned" if tier else "No active base tier to clear"
     if tier == "T2":
         count = session.scalar(
             select(func.count())

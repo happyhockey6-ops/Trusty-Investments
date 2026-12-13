@@ -1,6 +1,6 @@
 """Coverage is a reading of committed evidence, without source or metric I/O."""
 
-from itertools import islice
+from itertools import groupby, islice
 
 from sqlalchemy import func, insert, or_, select, update
 
@@ -8,6 +8,7 @@ from ibi.data_engine.sec_edgar.connector import COMPANYFACTS_URL, SUBMISSIONS_UR
 from ibi.db.models import (
     CoverageRecord,
     Issuer,
+    ListingInterval,
     RefreshItemRecord,
     RefreshRunRecord,
     SourceDocumentRecord,
@@ -107,7 +108,37 @@ def _endpoint(archive, attempt):
     return "not_attempted", "never_requested", None, None, None
 
 
-def update_coverage(session, present, latest, now):
+def _listing_origins(session):
+    listing = ListingInterval
+    intervals = session.execute(
+        select(
+            listing.issuer_id,
+            listing.first_seen_at,
+            listing.first_seen_source_document_id,
+            listing.ended_at,
+            listing.ended_source_document_id,
+        )
+        .order_by(listing.issuer_id, listing.first_seen_at, listing.first_seen_source_document_id)
+        .execution_options(yield_per=1000)
+    )
+    for identity, history in groupby(intervals, key=lambda row: row.issuer_id):
+        first = last = None
+        for _, start_at, start_id, end_at, end_id in history:
+            start = (start_at, start_id)
+            end = (end_at, end_id) if end_at is not None else None
+            # Overlapping share classes or a same-snapshot class/ticker
+            # replacement continue issuer presence even without a lineage link.
+            if first is None or (last is not None and start > last):
+                first, last = start, end
+            elif last is not None:
+                last = max(last, end) if end is not None else None
+        if last is None:
+            yield identity, ("available", "present_in_latest_snapshot", *first, None)
+        else:
+            yield identity, ("missing", "absent_from_latest_snapshot", *last, None)
+
+
+def update_coverage(session, now):
     record, item = CoverageRecord, RefreshItemRecord
     attempts = _attempts(session)
     submissions_attempts = _attempts(session, item.submissions_disposition)
@@ -135,9 +166,9 @@ def update_coverage(session, present, latest, now):
             ).where(record.superseded_at.is_(None))
         )
     }
-    listing_when, listing_doc = latest or (None, None)
+    origins = dict(_listing_origins(session))
     close, opened = [], []
-    for identity, cik in session.execute(select(Issuer.issuer_id, Issuer.cik)):
+    for identity in session.scalars(select(Issuer.issuer_id)):
         attempt = attempts.get(identity)
         generation = metrics.get(identity)
         if generation:
@@ -146,11 +177,9 @@ def update_coverage(session, present, latest, now):
             metric = ("error", "last_build_failed", attempt.finished_at, None, attempt.id)
         else:
             metric = ("not_attempted", "no_generation", None, None, None)
-        listing = (
-            ("available", "present_in_latest_snapshot")
-            if cik in present
-            else ("missing", "absent_from_latest_snapshot")
-        ) + (listing_when, listing_doc, None)
+        listing = origins.get(
+            identity, ("missing", "absent_from_latest_snapshot", None, None, None)
+        )
         for dataset, evidence in (
             ("sec_listing", listing),
             (
