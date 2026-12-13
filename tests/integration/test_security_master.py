@@ -486,25 +486,25 @@ def _legacy_deactivate(session, cik, when):
 
 
 def test_universe_recovers_old_code_add_and_remove(database, engine, capsys):
-    source = snapshot(database, 0, (1, "Fixture 1", "T1", None), (2, "Fixture 2", "T2", None))
+    snapshot(database, 0, (1, "Fixture 1", "T1", None))
     assert universe.main(["add", "1"]) == 0
+    apply(engine)
     (original,) = all_rows(engine, TierAssignment)
     with Session(engine) as session, session.begin():
         _legacy_deactivate(session, 1, datetime.now(UTC))
-        _legacy_track(session, 2, source.source_document_id)
-    with Session(engine) as session:
-        assert session.get(Issuer, issuer_id(2)) is None
     capsys.readouterr()
     assert universe.main(["add", "1"]) == 0
     assert capsys.readouterr().out == "Tracking T1 (CIK0000000001)\n"
     assert all_rows(engine, TierAssignment) == [original]
-    assert universe.main(["remove", "2"]) == 0
-    assert capsys.readouterr().out == "Deactivated T2 (CIK0000000002)\n"
-    with Session(engine) as session:
-        assert sync.check(session) == 3  # Membership is consistent, snapshots unapplied.
-    assert apply(engine)["t3_reconciled"] == 0
     with Session(engine) as session:
         assert sync.check(session) == 0
+
+    source = snapshot(database, 1, (1, "Fixture 1", "T1", None), (2, "Fixture 2", "T2", None))
+    with Session(engine) as session, session.begin():
+        _legacy_track(session, 2, source.source_document_id)
+        assert session.get(Issuer, issuer_id(2)) is None
+    assert universe.main(["remove", "2"]) == 0
+    assert capsys.readouterr().out == "Deactivated T2 (CIK0000000002)\n"
     assert universe.main(["add", "2"]) == 0
     assert apply(engine)["t3_reconciled"] == 0
     with Session(engine) as session:
@@ -644,8 +644,17 @@ def test_listing_presence_origin_handles_share_classes_gaps_and_late_rebuild(dat
     before = current()
     assert before.evidence_source_document_id == returned.source_document_id
     late = snapshot(database, 5, (1, "Issuer", "LATE", None))
+    observation_time = T0 + timedelta(seconds=5)
+    with Session(engine) as session:
+        assert not any(
+            row["cik"] == 1 for row in reads.listings_known_at(session, observation_time)
+        )
     assert apply(engine)["mode"] == "rebuild"
     assert current().evidence_source_document_id == late.source_document_id
+    with Session(engine) as session:
+        assert [row["ticker"] for row in reads.listings_known_at(session, observation_time)] == [
+            "LATE"
+        ]
     when = before.recorded_at.replace(tzinfo=UTC)
     with Session(engine) as session:
         evidence = {
