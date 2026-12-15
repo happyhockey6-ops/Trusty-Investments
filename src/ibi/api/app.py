@@ -17,13 +17,14 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from ibi.api import render, updates_page
+from ibi.api import render, universe_page, updates_page
 from ibi.api.directory import Company, Directory
 from ibi.core.types import ConflictingEvidence, Unknown
 from ibi.data_engine.sec_edgar.fixed_universe import FixedUniverseEntity
 from ibi.db.base import get_session_factory
 from ibi.financial_engine.resolver import canonical_decimal
 from ibi.research.fundamentals import LINE_ITEMS, Fundamentals, annual_fundamentals
+from ibi.securities import reads as securities_reads
 from ibi.updates.reads import load_run, load_runs
 
 SessionFactory = Callable[[], Session]
@@ -245,6 +246,71 @@ def create_app(session_factory: SessionFactory | None = None) -> FastAPI:
         body = updates_page.run_page(run, number) if run is not None else None
         if body is None:
             return HTMLResponse(updates_page.not_found(), status_code=404)
+        return HTMLResponse(body)
+
+    @app.get("/universe", response_class=HTMLResponse, include_in_schema=False)
+    def universe_directory(
+        q: str = "", tier: str = "", listing: str = "any", page: str = "1"
+    ) -> HTMLResponse:
+        def missing_page():
+            return HTMLResponse(universe_page.not_found("Universe page not found"), status_code=404)
+
+        try:
+            number = int(page) if page.isascii() and page.isdecimal() else 0
+        except ValueError:
+            number = 0
+        if (
+            number < 1
+            or tier not in ("", *universe_page.TIERS)
+            or listing not in universe_page.LISTING_FILTERS
+            or len(q) > 200
+            or "\x00" in q
+        ):
+            return missing_page()
+        with session() as s:
+            rows, total = securities_reads.search(
+                s,
+                q=q,
+                tier=tier or None,
+                listing=listing,
+                page=number,
+                size=universe_page.PAGE_SIZE,
+                sec_only=True,
+            )
+            if number > max(1, (total + universe_page.PAGE_SIZE - 1) // universe_page.PAGE_SIZE):
+                return missing_page()
+            body = universe_page.directory_page(
+                rows,
+                total,
+                number,
+                q=q,
+                tier=tier,
+                listing=listing,
+                header=securities_reads.directory_state(s),
+                evidence=securities_reads.directory_evidence(s, [row.issuer_id for row in rows]),
+            )
+        return HTMLResponse(body)
+
+
+    @app.get("/universe/{cik:int}", response_class=HTMLResponse, include_in_schema=False)
+    def universe_issuer(cik: int) -> HTMLResponse:
+        with session() as s:
+            view = securities_reads.issuer(s, cik) if 1 <= cik <= 9_999_999_999 else None
+            if view is None or view.identity.issuer_kind != "sec_registrant":
+                return HTMLResponse(
+                    universe_page.not_found("SEC issuer not found"), status_code=404
+                )
+            research_url = None
+            if any(
+                dataset.dataset == "sec_companyfacts" and record and record.status == "available"
+                for dataset, record in view.coverage
+            ):
+                company = Directory(s).resolve(str(cik))
+                if isinstance(company, Company) and company.ingested:
+                    research_url = company.url
+            body = universe_page.issuer_page(
+                view, cik, securities_reads.coverage_hashes(s, view.coverage), research_url
+            )
         return HTMLResponse(body)
 
     return app

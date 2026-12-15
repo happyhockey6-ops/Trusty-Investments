@@ -1,5 +1,6 @@
-"""Read-only security master projections for a future UI."""
+"""Read-only security master projections."""
 
+from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC
 
@@ -84,7 +85,7 @@ def _like(value):
     return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-def search(session, *, q=None, tier=None, listing="any", page=1, size=50):
+def search(session, *, q=None, tier=None, listing="any", page=1, size=50, sec_only=False):
     if (
         page < 1
         or size < 1
@@ -95,6 +96,8 @@ def search(session, *, q=None, tier=None, listing="any", page=1, size=50):
     interval = ListingInterval
     effective = effective_tier()
     matching = select(Issuer.issuer_id, Issuer.cik, Issuer.current_name, effective.label("tier"))
+    if sec_only:
+        matching = matching.where(Issuer.issuer_kind == "sec_registrant")
     lookup = select(interval.id).where(interval.issuer_id == Issuer.issuer_id)
     if q and q.strip():
         q = q.strip()
@@ -115,10 +118,13 @@ def search(session, *, q=None, tier=None, listing="any", page=1, size=50):
         present = lookup.where(interval.ended_at.is_(None)).exists()
         matching = matching.where(present if listing == "present" else ~present)
     total = session.scalar(select(func.count()).select_from(matching.subquery()))
+    offset = (page - 1) * size
+    if offset and offset >= total:
+        return [], total
     displayed = (
         matching.order_by(func.lower(Issuer.current_name), Issuer.issuer_id)
         .limit(size)
-        .offset((page - 1) * size)
+        .offset(offset)
         .cte()
     )
     ticker_uses = (
@@ -146,6 +152,63 @@ def search(session, *, q=None, tier=None, listing="any", page=1, size=50):
         SearchRow(identity, cik, name, tier_name, tuple(uses))
         for identity, (cik, name, tier_name, uses) in rows.items()
     ], total
+
+
+def directory_state(session):
+    """Return the watermark, newer snapshot count, and unfiltered SEC issuer tier totals."""
+    state = session.get(SyncState, 1)
+    pending = snapshots().order_by(None)
+    doc = SourceDocumentRecord
+    if state is not None and state.synced_retrieval_at is not None:
+        pending = pending.where(
+            or_(
+                doc.retrieval_date > state.synced_retrieval_at,
+                (doc.retrieval_date == state.synced_retrieval_at)
+                & (doc.id > state.synced_source_document_id),
+            )
+        )
+    count = session.scalar(select(func.count()).select_from(pending.subquery()))
+    classified = (
+        select(effective_tier().label("tier"))
+        .where(Issuer.issuer_kind == "sec_registrant")
+        .subquery()
+    )
+    totals = dict(
+        session.execute(select(classified.c.tier, func.count()).group_by(classified.c.tier)).all()
+    )
+    return state, count, totals
+
+
+def directory_evidence(session, identities):
+    """Load listings and current coverage for a page in two batched queries."""
+    listings, coverage = defaultdict(list), defaultdict(dict)
+    interval = ListingInterval
+    for identity, ticker, exchange in session.execute(
+        select(interval.issuer_id, interval.ticker, interval.exchange)
+        .where(interval.issuer_id.in_(identities), interval.ended_at.is_(None))
+        .order_by(interval.issuer_id, interval.ticker_key, interval.exchange, interval.id)
+    ):
+        listings[identity].append((ticker, exchange))
+    record = CoverageRecord
+    for identity, dataset, status in session.execute(
+        select(record.issuer_id, record.dataset, record.status).where(
+            record.issuer_id.in_(identities), record.superseded_at.is_(None)
+        )
+    ):
+        coverage[identity][dataset] = status
+    return listings, coverage
+
+
+def coverage_hashes(session, coverage):
+    sources = {
+        record.evidence_source_document_id
+        for _, record in coverage
+        if record and record.evidence_source_document_id is not None
+    }
+    doc = SourceDocumentRecord
+    return dict(
+        session.execute(select(doc.id, doc.content_sha256).where(doc.id.in_(sources))).all()
+    )
 
 
 def _knowledge_time(when):

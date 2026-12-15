@@ -94,6 +94,7 @@ def _page(title: str, body: str, *, style: str = "") -> str:
         f"<title>{escape(title)}</title><style>{_STYLE}{style}</style></head>"
         "<body><header><div class=bar><a class=brand href='/'>Trusty</a>"
         "<a class=updates-link href='/whats-new'>What’s New</a>"
+        "<a class=updates-link href='/universe'>Universe</a>"
         "<form action='/' role=search><input name=q aria-label='Search directory' "
         "placeholder='Find a company'><button>Go</button></form></div></header>"
         f"<main>{body}</main></body></html>"
